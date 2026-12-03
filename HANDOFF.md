@@ -4,7 +4,47 @@ Fork of `hamymarnie/marnie-plugins`. Remotes: `origin` = monsterlag/marnie-plugi
 `upstream` = hamymarnie/marnie-plugins. The plugin lives in `plugins/pixel-buddy/`; the
 marketplace is named `monsterlag-plugins`.
 
-## Start here (state on 2026-11-01)
+## Start here (state on 2026-12-03 — Option A rebuild, Fable VERDICT: PUSH, released)
+
+- **Released and installed:** Option A rebuild committed and pushed on `main` (`monsterlag/marnie-plugins`, targeting **Claude Code 2.1.334+** — Desktop `18.19841.1` pins `2.1.334`; CLI on Mac is `2.1.336` — and **`monster-compact` `0.10.0`**, which preserves the `monster-compact/compaction` contract in `types/index.d.ts` and persists it with `{ lasts: 'transcript' }`).
+- **Owner's account:** Claude Ultra (7d limit only, no 5h limit).
+
+### What changed on 2026-12-03 (Option A rebuild)
+
+1. **Event-driven `monster-compact/compaction` (`hooks/register.tsx`, `types/index.d.ts`):**
+   - Replaced the 1 Hz `watchCompaction` polling loop (3,600 `state.get` IPC round-trips/hr/session) with `on('state.set', { plugin: 'monster-compact', key: 'compaction' })` (with `.catch()`). Compaction events now arrive in ~6 ms with zero polling.
+   - Transcript restores (`lasts: 'transcript'` on resume/rewind) arrive with `next.origin.plugin === 'engine'` and update `compSeen` without falsely firing the compaction cut-in.
+   - Added `compCleared` atom set on `session.end(clear|resume)` and `session.load` without `id` (`/clear`, `/branch`), hiding stale `saved` figures from a prior conversation until `monster-compact` or an engine restore writes a fresh value.
+   - Context block now displays **cumulative `totalSaved`** (`saved 420k (3×)`) and overrun past threshold (`+Xk over compact` on desktop, `+Xk over` on terminal).
+2. **Real `SessionPromptCache` & adaptive 2-minute `SessionMode` cadence (`hooks/register.tsx`, `types/index.d.ts`):**
+   - Uses `e.promptCache` / `usage.promptCache` (`isWarm`, `expiresAt`, `ttl: '5m' | '1h'`) directly, falling back to `options.cacheTtl` only on older engines without `promptCache`.
+   - Replaced the 1 Hz `SessionMode` timer (3,600 redraws/hr/session) with a generation-guarded (`cacheGen`) adaptive `$.clock.after` scheduler: whole-minute boundaries (`60m..3m`) while `> 2m` remain, 1-second `M:SS` ticks only in the final 2 minutes (`2:00..0:01`), and 0 timers once cold or absent (~95% reduction in `SessionMode` IPC & DOM traffic).
+   - `SessionMode` now calls `await next(e)` and preserves sibling mods & engine mode labels (`keepsBeneath() === true`, 0 validator advice).
+3. **Lifecycle, Desktop SDK attach/detach & validation hardening (`hooks/register.tsx`, `.claude-plugin/plugin.json`):**
+   - Extracted idempotent `armUi($)` called from `session.start` (when already interactive/attached) and `on('session.attach')` (critical for Claude Desktop, which starts in SDK mode with `surface: null, isInteractive: false` and attaches afterward); disarms on `on('session.detach')` when `$.session.surfaces()` is empty, and refreshes `minute`/`cacheTick`/`adoptLimits` on attach/re-attach.
+   - Cancels prior timers on double `session.start` and `session.end(unload)`; skips UI timers in headless `-p`/SDK runs while still persisting `rateLimits` to `$.store`.
+   - Handles `session.load` and `session.end` (`clear`, `resume`, `unload`) cleanly; attaches replay-safe `.catch((_$, e, next) => next(e))` to all 3 gating hooks (`session.load`, `state.set`, `agent.spawn`); drops `e.cost !== undefined` from `isReply`; caps stored `agents` per turn at 64; adds `AbovePrompt` `isCollapsed` fast-path (skips state reads and SVG builds while returning a minimal `pixel-buddy` placeholder row); declares `engines["claude-code"]: ">=2.1.334"`.
+4. **SVG & animation pipeline optimization (`hooks/animate.ts`, `hooks/scene.ts`, `hooks/register.tsx`):**
+   - Added bit-packed frame masks (`Uint32Array`) + paint-order-preserving non-adjacent group coalescing in `animate.ts` (merging elements with identical frame masks whenever intervening groups are frame-disjoint or box-disjoint).
+   - **All 22/22 scenes now fit under 131 KB at full 100 ms (10 FPS):** `done` dropped from 163.7 KB → **100.2 KB @ 100 ms** (was 200 ms / 5 FPS) and `drive` dropped from 237.7 KB → **119.3 KB @ 100 ms** (was 200 ms / 5 FPS); total bleed+inline compile time dropped **216.7 ms → 97.2 ms** (2.23× faster) via shared `animatedBody` caching in `scene.ts`.
+   - Memoized `stretchBarSvg`, `hourglassSvg` (5 states), and `ctxBarSvg`.
+
+### Verification & Fable gate record (2026-12-03)
+
+- `npx -y -p typescript@5.6.3 tsc -p plugins/pixel-buddy --noEmit`: **0 errors** (was 5 TS2741 `isCollapsed` errors).
+- `claude plugin test plugins/pixel-buddy`: **36/36 pass** on both CLI `2.1.336` and Desktop `2.1.334`.
+- `claude plugin validate plugins/pixel-buddy`: passed (0 TS warnings, all 3 gating hooks with `.catch`, 0 `SessionMode` advice; only pre-existing `version` / directory `LICENSE_MISSING` / `ICON_MISSING`).
+- Playwright `tools/check-animation.mts`: **`all good`** — all 22 scenes × 2 cuts at 100 ms (`0 differ, worst 0 px` on `done`, `drive`, and all others except expected 2 px hidden left-edge AA on `fishing`/`hammock` bleed), plus 6/6 Desktop DOMPurify/morph checks `ok`.
+- Live Terminal PTY E2E (`monster-compact` `0.10.0` + candidate `pixel-buddy` on CLI `2.1.336`): `state.set` fired 6 ms after `/compact`, `ui.render` settled in 1.0–3.2 ms, band showed measured `saved 74k` / `saved ~29k`, and `/clear` cleared stale `saved`.
+- Live Claude Desktop (`18.19841.1`, engine `2.1.334`) visual E2E via Computer Use + 2x Retina `screencapture`: verified wide bleed (`216×104`, corner clip & right fade intact on `18.19841.1`, `4% 7d`, `97k / 1M context`, `10% used · 503k to compact` + 60% tick), narrow inline (`192×72`), and `SessionMode` (`cache 60m · ctx 10% · 97k/1M`) with `0 plugin error(s)` on reload.
+- **Native Fable review gate** (`infra-docs/bin/fable-review.sh` → `claude-fable-5-2`, 0 subagent models):
+  - **Round 1 (`BLOCK`):** Caught Desktop SDK startup (`surface=null` → `session.attach`), `scheduleCacheTick` re-entry race (`cacheGen`), `session.end(resume)`, `isReply` `cost`, `isCollapsed` empty box, `.catch` style; independently proved `animate.ts` paint-order exactness (0 differing frames across all 22 scenes at 100 ms). All fixed.
+  - **Round 2 (`VERDICT: PUSH`):** Confirmed all 6 fixes including live Desktop `2.1.334` SDK start → attach → detach → re-attach replay; noted 1 non-blocking re-attach refresh polish in `armUi` (applied and re-verified).
+- **Remaining gaps:** Live in-process `/resume` ordering and interactive Desktop `isCollapsed` toggle were verified via unit tests and engine type contracts rather than triggered live; `e2e/matrix.sh` T9 regex in `monster-compact` still expects legacy `~29k saved` ordering (verified directly against `screen.txt`).
+
+---
+
+## Previous state (2026-11-01)
 
 - **Released and installed:** the code on `main` (GitHub `monsterlag/marnie-plugins`) is `c1241da`;
   later commits change only this file. Installed on the owner's Mac as

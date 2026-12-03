@@ -6,12 +6,13 @@ import type { Compaction, Limit } from '../types'
 import { eventScenes, nativeScenes } from '../hooks/native'
 import { compact, flatten, topLevel } from '../hooks/animate'
 import { compactionFired, pick } from '../hooks/rotation'
-import { SVG_SOURCE_MAX, animatedSceneSvg } from '../hooks/scene'
+import { SVG_SOURCE_MAX, animatedSceneSvg, animationStep } from '../hooks/scene'
 import { publisher } from './fixtures/publisher'
 
 const NOW = Date.parse('2026-10-07T12:00:00.000Z')
 const PROPS = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 12,
   bodyColumns: 160,
@@ -294,6 +295,7 @@ describe('register', () => {
       for (const { name, scene } of [...Object.values(eventScenes), ...Object.values(nativeScenes).flat()]) {
         const svg = animatedSceneSvg(scene, variant)
         expect([name, variant, svg !== null]).toEqual([name, variant, true])
+        expect([name, variant, animationStep(scene, variant)]).toEqual([name, variant, 0.1])
         expect((svg as string).length).toBeLessThanOrEqual(SVG_SOURCE_MAX)
         // The desktop's scrub drops these, and every event-handler attribute.
         expect(/<(script|foreignObject|image|a|iframe)[\s>]/i.test(svg as string)).toBe(false)
@@ -321,5 +323,285 @@ describe('register', () => {
     // Translucent pixels on top of each other stack, so they stay separate.
     const glass = '<rect x="0" y="0" width="1" height="1" fill="#fff" fill-opacity="0.5"/>'
     expect(compact([glass, glass])).toBe('<path d="M0 0h1v1h-1z" fill="#fff" fill-opacity="0.5"/><path d="M0 0h1v1h-1z" fill="#fff" fill-opacity="0.5"/>')
+  })
+
+  test('desktop & terminal: cumulative totalSaved is shown across multiple compactions', { plugins: [publisher] }, async ($, on) => {
+    const cumulative: Compaction = {
+      compactAtPercent: 60,
+      count: 3,
+      lastSaved: 85_000,
+      lastSavedMeasured: true,
+      lastBefore: 165_000,
+      lastAfter: 80_000,
+      totalSaved: 420_000,
+      lastAt: NOW,
+    }
+    const { texts } = await columns($, on, cumulative, 40)
+    expect(texts.slice(-3)).toEqual(WITH_COMPACT('saved 420k (3×)'))
+  })
+
+  test('desktop & terminal: context past the compaction threshold shows overrun', { plugins: [publisher] }, async ($, on) => {
+    const { texts } = await columns($, on, ONE, 70)
+    expect(texts.slice(-3)).toEqual(['140k', '/ 200k context', '70% used · +20k over compact · saved ~172k'])
+    const term = await $.ui.mount({ plugin: 'pixel-buddy', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+    expect((await term.findAll({ type: 'Text' })).map(t => t.text)).toEqual([
+      '5h 41% 3h 12m · 7d 19% 6d 0h · ctx 140k/200k 70% · +20k over · saved ~172k',
+    ])
+  })
+
+  test('desktop: isCollapsed skips SVGs and returns a minimal placeholder row', { plugins: [publisher] }, async ($, on) => {
+    await band($, on, 'desktop', ONE, 40)
+    const collapsed = await $.ui.mount({
+      plugin: 'pixel-buddy',
+      surface: 'desktop',
+      component: 'AbovePrompt',
+      props: { ...PROPS, isCollapsed: true },
+    })
+    expect(await collapsed.findAll({ type: 'Svg' })).toHaveLength(0)
+    expect((await collapsed.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['pixel-buddy'])
+  })
+
+  test('desktop: a non-reply context measure without tokens does not falsely hide limits', { plugins: [publisher] }, async ($, on) => {
+    const ui = await band($, on, 'desktop', undefined, undefined, '2.1.335', [])
+    await $.session.measure({ context: { window: 200_000 }, rateLimits: [], changed: ['context'] })
+    expect((await ui.findAll({ type: 'Text' })).map(t => t.text).slice(0, 6)).toEqual(['–', '5h', 'waiting', '–', '7d', 'waiting'])
+  })
+
+  test('SessionMode: uses real promptCache with adaptive 2m cadence and preserves next(e)', { plugins: [publisher] }, async ($, on) => {
+    await band($, on, 'desktop', undefined, 40, '2.1.335')
+    const ui = await $.ui.mount({
+      plugin: 'pixel-buddy',
+      surface: 'desktop',
+      component: 'SessionMode',
+      props: { modes: ['focus'] },
+    })
+    expect(await ui.keepsBeneath()).toBe(true)
+    const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+    expect(await texts()).toContain('cache –')
+
+    // 5m TTL warm cache: starts at 5m (whole-minute display above 2m).
+    await $.session.measure({
+      context: { window: 200_000, tokens: 80_000, percent: 40 },
+      rateLimits: READ_LIMITS,
+      promptCache: { isWarm: true, expiresAt: NOW + 5 * 60_000, ttl: '5m' },
+      changed: ['context', 'promptCache'],
+    })
+    expect(await texts()).toContain('cache 5m')
+
+    // Advancing 30s inside >2m window keeps whole-minute display (no 1s churn).
+    await clock.advance(30_000)
+    expect(await texts()).toContain('cache 5m')
+
+    // Advancing to 2m remaining switches to M:SS 1-second cadence.
+    await clock.advance(2 * 60_000 + 30_100)
+    expect(await texts()).toContain('cache 2:00')
+
+    await clock.advance(1_100)
+    expect(await texts()).toContain('cache 1:59')
+
+    // Past expiry transitions to cold.
+    await clock.advance(2 * 60_000)
+    expect(await texts()).toContain('cache cold')
+
+    // Explicit cold promptCache shows cold immediately.
+    await $.session.measure({
+      context: { window: 200_000, tokens: 80_000, percent: 40 },
+      rateLimits: READ_LIMITS,
+      promptCache: { isWarm: false, ttl: '1h' },
+      changed: ['promptCache'],
+    })
+    expect(await texts()).toContain('cache cold')
+  })
+
+  test('compaction cut-in fires immediately via state.set without polling', {
+    plugins: [
+      {
+        name: 'monster-compact',
+        register(on) {
+          on('session.start', async ($, e, next) => {
+            await $.state.set({ plugin: 'monster-compact', key: 'compaction' }, {
+              compactAtPercent: 60,
+              count: 0,
+              lastSaved: 0,
+              lastSavedMeasured: false,
+              totalSaved: 0,
+              lastAt: null,
+            })
+            return next(e)
+          })
+          on('turn.complete', async ($, e, next) => {
+            await $.state.set({ plugin: 'monster-compact', key: 'compaction' }, {
+              compactAtPercent: 60,
+              count: 1,
+              lastSaved: 172_000,
+              lastSavedMeasured: false,
+              totalSaved: 172_000,
+              lastAt: await $.clock.now(),
+            })
+            return next(e)
+          })
+        },
+      },
+    ],
+  }, async ($, on) => {
+    on('turn.complete', (_$, e) => ({ text: e.answer }))
+    const ui = await band($, on, 'desktop', undefined, 40, '2.1.335')
+    const mascotSrc = async () =>
+      (await ui.findAll({ type: 'Svg' }))
+        .map(s => s.props as { source: string; alt: string })
+        .find(s => s.alt.startsWith('Claude is'))?.source
+    const before = await mascotSrc()
+    const compSvg = animatedSceneSvg(eventScenes.compaction!.scene, 'bleed')
+
+    // Trigger a live compaction publish from monster-compact on turn.complete.
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 100, isAborted: false })
+    // Advance past done's single loop (6s) so relax begins and compaction cuts in immediately.
+    await clock.advance(6_500)
+    expect(await mascotSrc()).not.toBe(before)
+    expect(await mascotSrc()).toBe(compSvg)
+  })
+
+  test('session.end(clear) resets context and cache; skipped session.load preserves state', { plugins: [publisher] }, async ($, on) => {
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    on('session.load', () => ({ skip: 'blocked' }))
+    const ui = await band($, on, 'desktop', ONE, 40, '2.1.335')
+    const mode = await $.ui.mount({ plugin: 'pixel-buddy', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
+    await $.session.measure({
+      context: { window: 200_000, tokens: 80_000, percent: 40 },
+      rateLimits: READ_LIMITS,
+      promptCache: { isWarm: true, expiresAt: NOW + 10 * 60_000, ttl: '1h' },
+      changed: ['context', 'promptCache'],
+    })
+    expect((await mode.findAll({ type: 'Text' })).map(t => t.text)).toContain('cache 10m')
+
+    // A skipped session.load must leave live state untouched.
+    await $.session.load({ id: 's2' })
+    expect((await mode.findAll({ type: 'Text' })).map(t => t.text)).toContain('cache 10m')
+
+    // session.end(clear) clears context, cache, and stale saved count cleanly.
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+    expect((await mode.findAll({ type: 'Text' })).map(t => t.text)).toContain('cache –')
+    const afterClear = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+    expect(afterClear.some(t => t.startsWith('waiting'))).toBe(true)
+    expect(afterClear.some(t => t.includes('saved'))).toBe(false)
+  })
+
+  test('session.end(unload) cancels all timers cleanly', { plugins: [publisher] }, async ($, on) => {
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    let storeGets = 0
+    on('store.get', () => {
+      storeGets++
+      return { value: undefined }
+    })
+    await band($, on, 'desktop', undefined, 40, '2.1.335')
+    await $.session.end({ reason: 'unload', sessionId: 's1', resume: { id: 's1' } })
+    const afterUnload = storeGets
+    await clock.advance(3 * 60_000)
+    expect(storeGets).toBe(afterUnload)
+  })
+
+  test('double session.start cancels previous timers instead of leaking duplicates', { plugins: [publisher] }, async ($, on) => {
+    let storeGets = 0
+    on('store.get', () => {
+      storeGets++
+      return { value: undefined }
+    })
+    await band($, on, 'desktop', undefined, 40, '2.1.335')
+    await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+    const baseline = storeGets
+    // One 60s tick should trigger exactly 1 adoptLimits() store.get, not 2.
+    await clock.advance(60_000)
+    expect(storeGets - baseline).toBe(1)
+  })
+
+  test('headless session starts no UI timers while still keeping rate limits in store', { plugins: [publisher] }, async ($, on) => {
+    clock = mock.clock(on, { now: NOW })
+    let storedLimits: unknown
+    on('store.get', () => ({ value: undefined }))
+    on('store.set', (_$, e) => {
+      if (e.key === 'limits') storedLimits = e.value
+      return { value: undefined }
+    })
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('session.measure', (_$, e) => ({ changed: e.changed }))
+    on('session.version', () => ({ value: { version: '2.1.335', base: '2.1.335' } }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200_000 }, rateLimits: [] } }))
+    await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
+    await $.session.measure({
+      context: { window: 200_000, tokens: 10_000, percent: 5 },
+      rateLimits: [WEEK],
+      changed: ['context', 'rateLimits'],
+    })
+    expect((storedLimits as { limits: Limit[] } | undefined)?.limits).toEqual([WEEK])
+  })
+
+  test('desktop SDK startup: starts with surface=null, arms timers on session.attach, disarms on session.detach', { plugins: [publisher] }, async ($, on) => {
+    clock = mock.clock(on, { now: NOW })
+    let surfaces: string[] = []
+    let storeGets = 0
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+    on('session.measure', (_$, e) => ({ changed: e.changed }))
+    on('session.version', () => ({ value: { version: '2.1.334', base: '2.1.334' } }))
+    on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200_000, tokens: 80_000, percent: 40 }, rateLimits: [WEEK] } }))
+    on('session.surfaces', () => ({ value: surfaces as unknown as readonly ('desktop')[] }))
+    on('session.attach', (_$, e) => {
+      surfaces = [e.surface]
+      return { clientId: e.clientId }
+    })
+    on('session.detach', (_$, e) => {
+      surfaces = []
+      return { clientId: e.clientId }
+    })
+    on('store.get', () => {
+      storeGets++
+      return { value: undefined }
+    })
+
+    // Exact Claude Desktop startup: SDK mode with no surface yet.
+    await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
+    const beforeAttach = storeGets
+    await clock.advance(60_000)
+    expect(storeGets).toBe(beforeAttach)
+
+    // Desktop attaches its surface afterwards: minute, scene, and cache timers must arm!
+    await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+    const afterAttach = storeGets
+    expect(afterAttach).toBe(beforeAttach + 1)
+    const ui = await $.ui.mount({ plugin: 'pixel-buddy', surface: 'desktop', component: 'AbovePrompt', props: PROPS })
+    const mode = await $.ui.mount({ plugin: 'pixel-buddy', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
+    const firstMascot = (await ui.findAll({ type: 'Svg' }))
+      .map(s => s.props as { source: string; alt: string })
+      .find(s => s.alt.startsWith('Claude is'))?.source
+
+    await $.session.measure({
+      context: { window: 200_000, tokens: 80_000, percent: 40 },
+      rateLimits: [WEEK],
+      promptCache: { isWarm: true, expiresAt: NOW + 60_000 + 3 * 60_000, ttl: '5m' },
+      changed: ['context', 'promptCache'],
+    })
+    expect((await mode.findAll({ type: 'Text' })).map(t => t.text)).toContain('cache 3m')
+
+    // Advancing 60s fires minute timer (store.get), rotates scene, and drops cache to 2:00!
+    await clock.advance(60_100)
+    expect(storeGets).toBe(afterAttach + 1)
+    expect((await mode.findAll({ type: 'Text' })).map(t => t.text)).toContain('cache 2:00')
+    const laterMascot = (await ui.findAll({ type: 'Svg' }))
+      .map(s => s.props as { source: string; alt: string })
+      .find(s => s.alt.startsWith('Claude is'))?.source
+    expect(laterMascot).not.toBe(firstMascot)
+
+    // Detaching last surface disarms timers cleanly.
+    await $.session.detach({ surface: 'desktop', clientId: 'desktop:default', reason: 'detach' })
+    const afterDetach = storeGets
+    await clock.advance(2 * 60_000)
+    expect(storeGets).toBe(afterDetach)
+  })
+
+  test('session.end(resume) clears stale saved count until restore or next write', { plugins: [publisher] }, async ($, on) => {
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    const ui = await band($, on, 'desktop', ONE, 40, '2.1.335')
+    expect((await ui.findAll({ type: 'Text' })).some(t => t.text.includes('saved'))).toBe(true)
+    await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+    expect((await ui.findAll({ type: 'Text' })).some(t => t.text.includes('saved'))).toBe(false)
   })
 })

@@ -4,6 +4,7 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 // ms; null while it runs). `id` is absent for one the engine gave no id.
 export type AgentRun = { id?: string; from: number; until: number | null }
 export type Ctx = { tokens?: number; window: number; percent?: number }
+export type CacheState = { isWarm: boolean; expiresAt: number | null; ttlMs: number }
 
 // A mirror of monster-compact's contract (its types/index.d.ts). That plugin owns and
 // writes the value; this one only reads it, to draw the context tick and the to-compact column. Keep in step.
@@ -37,14 +38,15 @@ declare module 'claude-code' {
       mood: Mood
       moodAt: number
       frame: number
-      cacheAt: number | null
-      now: number
+      cache: CacheState | null
+      cacheTick: number
       minute: number
       ctx: Ctx | null
       limits: Limit[]
       limitsAt: number
       noLimits: boolean
       compSeen: { count: number; lastAt: number | null } | null
+      compCleared: boolean
       compactions: number[]
       agents: AgentRun[]
     }

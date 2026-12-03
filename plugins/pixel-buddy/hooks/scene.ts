@@ -97,7 +97,23 @@ const ANIMATION_STEPS = [0.1, 0.2]
 // 200 ms where that does not fit SVG_SOURCE_MAX; null where neither does. animationStep
 // says which step a scene and cut got.
 const animated = new Map<NativeScene, Partial<Record<SceneVariant, string | null>>>()
+const bodies = new Map<NativeScene, Map<number, string>>()
 const steps = new Map<NativeScene, Partial<Record<SceneVariant, number>>>()
+
+function cachedBody(scene: NativeScene, step: number): string {
+  let byStep = bodies.get(scene)
+  if (!byStep) {
+    byStep = new Map()
+    bodies.set(scene, byStep)
+  }
+  let body = byStep.get(step)
+  if (body === undefined) {
+    body = animatedBody(scene, step)
+    byStep.set(step, body)
+  }
+  return body
+}
+
 export const animationStep = (scene: NativeScene, variant: SceneVariant = 'bleed'): number | undefined => {
   animatedSceneSvg(scene, variant)
   return steps.get(scene)?.[variant]
@@ -109,7 +125,7 @@ export function animatedSceneSvg(scene: NativeScene, variant: SceneVariant = 'bl
   if (svg === undefined) {
     svg = null
     for (const step of ANIMATION_STEPS) {
-      const built = wrap(variant, animatedBody(scene, step))
+      const built = wrap(variant, cachedBody(scene, step))
       if (built.length <= SVG_SOURCE_MAX) {
         svg = built
         steps.set(scene, { ...steps.get(scene), [variant]: step })

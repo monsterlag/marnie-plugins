@@ -5,12 +5,15 @@
     "name": "monsterlag",
     "url": "https://github.com/monsterlag"
   },
+  "engines": {
+    "claude-code": ">=2.1.334"
+  },
   "types": "./types/index.d.ts",
   "userConfig": {
     "cacheTtl": {
       "type": "string",
-      "title": "Prompt cache TTL",
-      "description": "How long the prompt cache lives after each request",
+      "title": "Prompt cache TTL (fallback)",
+      "description": "Fallback prompt cache TTL when the engine does not report promptCache directly",
       "default": "1h",
       "options": [
         "5m",
